@@ -1,4 +1,5 @@
-// desktop-helper v0.3.0 core: config, TCP JSON server, action dispatch.
+// desktop-helper v0.4.0 core: config, TCP JSON server, action dispatch
+// with background-first delivery routing (see Background.cs).
 // Protocol and behaviour are intentionally identical to v0.2.16
 // (helper.ps1): one JSON line per connection, params nested, identity =
 // source Tailscale IP matched against config.json allowlist, config
@@ -34,6 +35,9 @@ namespace DesktopHelper
         public List<ClientEntry> Clients = new List<ClientEntry>();
         public bool CloseToTray = true;
         public bool Indicator = true;
+        public bool BackgroundFirst = true;
+        public bool UserGuard = true;
+        public int UserGuardMs = 1500;
     }
 
     public class ActivityItem
@@ -43,6 +47,7 @@ namespace DesktopHelper
         public string Source = "";
         public string Action = "";
         public string Result = "";
+        public string Channel = "";
     }
 
     public static class Paths
@@ -95,6 +100,12 @@ namespace DesktopHelper
                     cfg.CloseToTray = Convert.ToBoolean(f);
                 if (ui.TryGetValue("indicator", out f) && f != null)
                     cfg.Indicator = Convert.ToBoolean(f);
+                if (ui.TryGetValue("background_first", out f) && f != null)
+                    cfg.BackgroundFirst = Convert.ToBoolean(f);
+                if (ui.TryGetValue("user_guard", out f) && f != null)
+                    cfg.UserGuard = Convert.ToBoolean(f);
+                if (ui.TryGetValue("user_guard_ms", out f) && f != null)
+                    cfg.UserGuardMs = Convert.ToInt32(f);
             }
             return cfg;
         }
@@ -114,6 +125,9 @@ namespace DesktopHelper
             Dictionary<string, object> ui = new Dictionary<string, object>();
             ui["close_to_tray"] = cfg.CloseToTray;
             ui["indicator"] = cfg.Indicator;
+            ui["background_first"] = cfg.BackgroundFirst;
+            ui["user_guard"] = cfg.UserGuard;
+            ui["user_guard_ms"] = cfg.UserGuardMs;
             Dictionary<string, object> root = new Dictionary<string, object>();
             root["port"] = cfg.Port;
             root["bind_ip"] = cfg.BindIp;
@@ -157,7 +171,7 @@ namespace DesktopHelper
 
     public class HelperServer
     {
-        public const string Version = "0.3.0";
+        public const string Version = "0.4.0";
         private const int MaxRequestChars = 1048576;
         private const int MaxTypeChars = 10000;
 
@@ -195,7 +209,7 @@ namespace DesktopHelper
                 if (!File.Exists(Paths.Log)) return;
                 string[] lines = File.ReadAllLines(Paths.Log, Encoding.UTF8);
                 Regex rx = new Regex(
-                    @"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) client=(\S+) source=(\S+) action=(\S+) result=(\S+)");
+                    @"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) client=(\S+) source=(\S+) action=(\S+) result=(\S+)(?: via=(\S+))?");
                 for (int i = Math.Max(0, lines.Length - 200); i < lines.Length; i++)
                 {
                     Match m = rx.Match(lines[i]);
@@ -206,6 +220,7 @@ namespace DesktopHelper
                     a.Time = t; a.Client = m.Groups[2].Value;
                     a.Source = m.Groups[3].Value; a.Action = m.Groups[4].Value;
                     a.Result = m.Groups[5].Value;
+                    a.Channel = m.Groups[6].Success ? m.Groups[6].Value : "";
                     Recent.Add(a);
                     LastSeen[a.Client] = t;
                 }
@@ -304,7 +319,14 @@ namespace DesktopHelper
             return s;
         }
 
+        private string lastChannel = "";
         private void WriteLog(string client, string source, string action, string result)
+        {
+            WriteLog(client, source, action, result, "");
+        }
+
+        private void WriteLog(string client, string source, string action,
+            string result, string channel)
         {
             ActivityItem a = new ActivityItem();
             a.Time = DateTime.Now;
@@ -312,9 +334,11 @@ namespace DesktopHelper
             a.Source = Sanitize(source);
             a.Action = Sanitize(action.Replace(' ', '_'));
             a.Result = result;
+            a.Channel = Sanitize(channel);
             string line = a.Time.ToString("yyyy-MM-dd HH:mm:ss") +
                 " client=" + a.Client + " source=" + a.Source +
-                " action=" + a.Action + " result=" + a.Result;
+                " action=" + a.Action + " result=" + a.Result +
+                (a.Channel.Length > 0 ? " via=" + a.Channel : "");
             lock (logLock)
             {
                 try { File.AppendAllText(Paths.Log, line + "\r\n", Encoding.UTF8); }
@@ -411,22 +435,35 @@ namespace DesktopHelper
                     return;
                 }
 
+                bool lease = GetString(parms, "delivery") == "foreground";
                 try
                 {
                     logSuffix = "";
-                    object result = InvokeAction(action, parms);
+                    lastChannel = "";
+                    if (lease)
+                        WriteLog(clientName, sourceIp, action + ":lease_start",
+                            "ok", "sendinput");
+                    object result = InvokeAction(action, parms, cfg);
+                    if (lease)
+                        WriteLog(clientName, sourceIp, action + ":lease_end",
+                            "ok", "sendinput");
                     WriteLog(clientName, sourceIp,
                         logSuffix.Length > 0 ? action + ":" + logSuffix : action,
-                        "ok");
+                        "ok", lastChannel);
                     Dictionary<string, object> ok = new Dictionary<string, object>();
                     ok["ok"] = true; ok["action"] = action; ok["result"] = result;
                     SendReply(writer, ok);
                 }
                 catch (Exception ex)
                 {
-                    WriteLog(clientName, sourceIp, action, "error");
+                    if (lease)
+                        WriteLog(clientName, sourceIp, action + ":lease_end",
+                            "error", "sendinput");
+                    WriteLog(clientName, sourceIp, action, "error", lastChannel);
                     Dictionary<string, object> err = new Dictionary<string, object>();
                     err["ok"] = false; err["action"] = action; err["error"] = ex.Message;
+                    DeliveryException dex = ex as DeliveryException;
+                    if (dex != null) err["error_code"] = dex.Code;
                     SendReply(writer, err);
                 }
             }
@@ -606,17 +643,228 @@ namespace DesktopHelper
             throw new Exception("unknown key name: " + name);
         }
 
-        private object InvokeAction(string action, Dictionary<string, object> p)
+        // ---- v0.4.0 background-first routing ----
+        // delivery:"background" never touches the physical cursor or
+        // foreground focus and never silently escalates; it throws
+        // background_unavailable with the reason. delivery:"foreground"
+        // is an explicit lease: user-activity guard, red banner,
+        // SendInput, lease logged. Legacy actions without a delivery
+        // parameter keep their v0.3.0 behaviour (foreground input,
+        // UIA for ui_*), except ui_focus which now requires a lease.
+        // The unified `act` action defaults to background when
+        // background_first is on.
+        private string Delivery(Dictionary<string, object> p,
+            HelperConfig cfg, string legacyDefault)
+        {
+            string d = GetString(p, "delivery");
+            if (string.IsNullOrEmpty(d)) return legacyDefault;
+            d = d.ToLowerInvariant();
+            if (d != "background" && d != "foreground")
+                throw new Exception(
+                    "delivery must be background or foreground");
+            return d;
+        }
+
+        private void ForegroundGate(Dictionary<string, object> p,
+            HelperConfig cfg)
+        {
+            int waitMs;
+            if (!HasNum(p, "wait_ms", out waitMs)) waitMs = 0;
+            if (waitMs < 0) waitMs = 0;
+            if (waitMs > 30000) waitMs = 30000;
+            UserActivity.GuardForeground(cfg, waitMs);
+            Native.ShowWorkingIndicator();
+            lastChannel = "sendinput";
+        }
+
+        private IntPtr TargetRoot(Dictionary<string, object> p,
+            int? x, int? y)
+        {
+            object hwndValue = GetRaw(p, "hwnd");
+            if (hwndValue != null)
+                return Win32.RootOf(new IntPtr(Convert.ToInt64(hwndValue)));
+            string title = GetString(p, "window_title");
+            if (!string.IsNullOrEmpty(title))
+            {
+                IntPtr found = Win32.FindWindowByTitle(title);
+                if (found == IntPtr.Zero)
+                    throw new Exception("window not found: " + title);
+                return Win32.RootOf(found);
+            }
+            if (x.HasValue && y.HasValue)
+            {
+                Win32.POINT pt;
+                pt.x = x.Value; pt.y = y.Value;
+                IntPtr hit = Win32.WindowFromPoint(pt);
+                if (hit != IntPtr.Zero) return Win32.RootOf(hit);
+            }
+            return Win32.GetForegroundWindow();
+        }
+
+        private bool HasExplicitTarget(Dictionary<string, object> p)
+        {
+            return GetRaw(p, "hwnd") != null ||
+                !string.IsNullOrEmpty(GetString(p, "window_title"));
+        }
+
+        private Dictionary<string, object> BackgroundClick(
+            Dictionary<string, object> p, int x, int y, string button,
+            bool dbl)
+        {
+            List<string> reasons = new List<string>();
+            bool explicitTarget = HasExplicitTarget(p);
+            IntPtr root = TargetRoot(p, x, y);
+            // 1) UIA hit-test invoke (left button only). Only when the
+            // point actually hit-tests to the intended window.
+            if (button == "left" && !dbl)
+            {
+                Win32.POINT pt;
+                pt.x = x; pt.y = y;
+                IntPtr hit = Win32.WindowFromPoint(pt);
+                bool hitOk = !explicitTarget ||
+                    (hit != IntPtr.Zero && Win32.RootOf(hit) == root);
+                if (hitOk)
+                {
+                    try
+                    {
+                        string logName;
+                        Dictionary<string, object> res =
+                            UiAutomation.HitTestInvoke(x, y, out logName);
+                        if (res != null)
+                        {
+                            logSuffix = logName;
+                            lastChannel = "uia";
+                            return res;
+                        }
+                        reasons.Add("no actionable UIA element at point");
+                    }
+                    catch (Exception ex) { reasons.Add("uia: " + ex.Message); }
+                }
+                else reasons.Add("point occluded for UIA hit-test");
+            }
+            // 2) PostMessage to child HWND (works occluded/background
+            // for classic Win32; discard list refused inside).
+            try
+            {
+                Dictionary<string, object> res =
+                    PostMessageChannel.Click(root, x, y, button, dbl);
+                lastChannel = "postmessage";
+                return res;
+            }
+            catch (DeliveryException ex) { reasons.Add(ex.Message); }
+            // 3) Synthetic touch pointer (left only, must be visible).
+            if (button == "left")
+            {
+                try
+                {
+                    Dictionary<string, object> res = SyntheticPointer.Tap(
+                        x, y, explicitTarget ? root : IntPtr.Zero, dbl);
+                    lastChannel = "synthetic_pointer";
+                    return res;
+                }
+                catch (DeliveryException ex) { reasons.Add(ex.Message); }
+            }
+            else reasons.Add("synthetic pointer is left-button only");
+            throw new DeliveryException("background_unavailable",
+                "background click unavailable: " +
+                string.Join("; ", reasons.ToArray()));
+        }
+
+        private Dictionary<string, object> BackgroundDrag(
+            Dictionary<string, object> p, int x1, int y1, int x2, int y2,
+            string button, int duration)
+        {
+            if (button != "left")
+                throw new DeliveryException("background_unavailable",
+                    "background drag is left-button only (synthetic touch)");
+            IntPtr root = TargetRoot(p, x1, y1);
+            Dictionary<string, object> res = SyntheticPointer.Drag(
+                x1, y1, x2, y2,
+                HasExplicitTarget(p) ? root : IntPtr.Zero, duration);
+            lastChannel = "synthetic_pointer";
+            return res;
+        }
+
+        private Dictionary<string, object> BackgroundScroll(
+            Dictionary<string, object> p, int notches, bool horizontal)
+        {
+            int x = 0, y = 0;
+            bool hasPoint = HasNum(p, "x", out x) && HasNum(p, "y", out y);
+            if (!hasPoint)
+            {
+                // Element-targeted scroll via ScrollPattern.
+                if (GetString(p, "name") != null ||
+                    GetString(p, "automation_id") != null ||
+                    GetString(p, "id") != null)
+                {
+                    string logName;
+                    Dictionary<string, object> res =
+                        UiAutomation.ScrollElement(p, out logName);
+                    logSuffix = logName;
+                    lastChannel = "uia";
+                    return res;
+                }
+                throw new DeliveryException("background_unavailable",
+                    "background scroll needs x/y or an element name");
+            }
+            CheckInScreen(x, y);
+            IntPtr root = TargetRoot(p, x, y);
+            List<string> reasons = new List<string>();
+            try
+            {
+                Dictionary<string, object> res =
+                    PostMessageChannel.Scroll(root, x, y, notches, horizontal);
+                lastChannel = "postmessage";
+                return res;
+            }
+            catch (DeliveryException ex) { reasons.Add(ex.Message); }
+            try
+            {
+                Dictionary<string, object> res =
+                    SyntheticPointer.SwipeScroll(x, y, notches, horizontal,
+                        HasExplicitTarget(p) ? root : IntPtr.Zero);
+                lastChannel = "synthetic_pointer";
+                return res;
+            }
+            catch (DeliveryException ex) { reasons.Add(ex.Message); }
+            throw new DeliveryException("background_unavailable",
+                "background scroll unavailable: " +
+                string.Join("; ", reasons.ToArray()));
+        }
+
+        private int[] ParseHotkey(Dictionary<string, object> p,
+            out List<object> keyList)
+        {
+            object keys = GetRaw(p, "keys");
+            if (keys == null) throw new Exception("hotkey needs keys");
+            List<string> names = new List<string>();
+            if (keys is string)
+            {
+                foreach (string part in ((string)keys).Split('+'))
+                    if (part.Trim().Length > 0) names.Add(part.Trim());
+            }
+            else if (keys is System.Collections.ArrayList)
+            {
+                foreach (object k in (System.Collections.ArrayList)keys)
+                    names.Add(Convert.ToString(k));
+            }
+            if (names.Count == 0 || names.Count > 6)
+                throw new Exception("hotkey needs 1-6 keys");
+            int[] vks = new int[names.Count];
+            keyList = new List<object>();
+            for (int i = 0; i < names.Count; i++)
+            {
+                vks[i] = VirtualKey(names[i]);
+                keyList.Add(names[i]);
+            }
+            return vks;
+        }
+
+        private object InvokeAction(string action,
+            Dictionary<string, object> p, HelperConfig cfg)
         {
             if (Native.IsPaused)
                 throw new Exception("paused by local emergency hotkey Ctrl+Alt+Q");
-            string[] inputActions = { "mouse_move", "mouse_click", "mouse_drag",
-                "mouse_scroll", "mouse_down", "mouse_up", "type_text",
-                "hotkey", "key_down", "key_up",
-                "ui_invoke", "ui_set_value", "ui_focus" };
-            if (Array.IndexOf(inputActions, action) >= 0)
-                Native.ShowWorkingIndicator();
-
             Dictionary<string, object> r = new Dictionary<string, object>();
             int x, y;
             switch (action)
@@ -627,24 +875,85 @@ namespace DesktopHelper
                     r["time"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                     r["screen"] = RectDict(SystemInformation.VirtualScreen);
                     r["monitors"] = Monitors();
+                    r["background_first"] = cfg.BackgroundFirst;
+                    r["user_guard"] = cfg.UserGuard;
+                    r["user_guard_ms"] = cfg.UserGuardMs;
+                    r["user_idle_ms"] = (int)UserActivity.IdleMs;
+                    Dictionary<string, object> cf =
+                        Win32.CursorAndForeground();
+                    r["cursor"] = cf["cursor"];
+                    r["foreground_title"] = cf["foreground_title"];
+                    r["foreground_hwnd"] = cf["foreground_hwnd"];
+                    List<object> modes = new List<object>();
+                    modes.Add("uia"); modes.Add("postmessage");
+                    modes.Add("synthetic_pointer"); modes.Add("sendinput");
+                    r["delivery_modes"] = modes;
                     return r;
                 case "screenshot":
                     return Screenshot(p);
+                case "act":
+                    {
+                        string kind = (GetString(p, "kind") ?? "")
+                            .ToLowerInvariant();
+                        string mapped;
+                        switch (kind)
+                        {
+                            case "click": mapped = "mouse_click"; break;
+                            case "drag": mapped = "mouse_drag"; break;
+                            case "scroll": mapped = "mouse_scroll"; break;
+                            case "type": mapped = "type_text"; break;
+                            case "key": mapped = "hotkey"; break;
+                            case "move": mapped = "mouse_move"; break;
+                            default:
+                                throw new Exception(
+                                    "act needs kind click/drag/scroll/type/key/move");
+                        }
+                        if (GetString(p, "delivery") == null)
+                            p["delivery"] = cfg.BackgroundFirst
+                                ? "background" : "foreground";
+                        return InvokeAction(mapped, p, cfg);
+                    }
                 case "mouse_move":
-                    if (!HasNum(p, "x", out x) || !HasNum(p, "y", out y))
-                        throw new Exception("mouse_move needs x and y");
-                    CheckInScreen(x, y);
-                    Native.MoveMouse(x, y);
-                    r["x"] = x; r["y"] = y;
-                    return r;
+                    {
+                        if (!HasNum(p, "x", out x) || !HasNum(p, "y", out y))
+                            throw new Exception("mouse_move needs x and y");
+                        if (Delivery(p, cfg, "foreground") == "background")
+                            throw new DeliveryException(
+                                "background_unavailable",
+                                "mouse_move moves the physical cursor by " +
+                                "definition; use act click with background " +
+                                "delivery or a foreground lease");
+                        CheckInScreen(x, y);
+                        ForegroundGate(p, cfg);
+                        Native.MoveMouse(x, y);
+                        r["x"] = x; r["y"] = y;
+                        r["delivery_mode"] = "sendinput";
+                        return r;
+                    }
                 case "mouse_click":
                     {
                         string button = Button(p);
-                        MaybeMove(p);
                         bool dbl = GetBool(p, "double");
+                        if (Delivery(p, cfg, "foreground") == "background")
+                        {
+                            if (!HasNum(p, "x", out x) ||
+                                !HasNum(p, "y", out y))
+                                throw new DeliveryException(
+                                    "background_unavailable",
+                                    "background click needs x and y");
+                            CheckInScreen(x, y);
+                            Dictionary<string, object> res =
+                                BackgroundClick(p, x, y, button, dbl);
+                            res["button"] = button;
+                            res["double"] = dbl;
+                            return res;
+                        }
+                        ForegroundGate(p, cfg);
+                        MaybeMove(p);
                         Native.Click(button);
                         if (dbl) { Thread.Sleep(80); Native.Click(button); }
                         r["button"] = button; r["double"] = dbl;
+                        r["delivery_mode"] = "sendinput";
                         return r;
                     }
                 case "type_text":
@@ -653,33 +962,60 @@ namespace DesktopHelper
                         if (text == null) throw new Exception("type_text needs text");
                         if (text.Length > MaxTypeChars)
                             throw new Exception("text too long (max " + MaxTypeChars + " chars)");
+                        if (Delivery(p, cfg, "foreground") == "background")
+                        {
+                            if (!HasExplicitTarget(p) &&
+                                GetString(p, "name") == null &&
+                                GetString(p, "automation_id") == null)
+                                throw new DeliveryException(
+                                    "background_unavailable",
+                                    "background type needs window_title/" +
+                                    "hwnd or an element name");
+                            if (GetString(p, "name") != null ||
+                                GetString(p, "automation_id") != null)
+                            {
+                                string logName;
+                                Dictionary<string, object> res =
+                                    UiAutomation.SetValue(p, out logName);
+                                logSuffix = logName;
+                                lastChannel = "uia";
+                                res["delivery_mode"] = "uia";
+                                return res;
+                            }
+                            IntPtr root = TargetRoot(p, null, null);
+                            Dictionary<string, object> pm =
+                                PostMessageChannel.TypeText(root, text);
+                            lastChannel = "postmessage";
+                            return pm;
+                        }
+                        ForegroundGate(p, cfg);
                         if (text.Length > 0) Native.TypeText(text);
                         r["chars"] = text.Length;
+                        r["delivery_mode"] = "sendinput";
                         return r;
                     }
                 case "hotkey":
                     {
-                        object keys = GetRaw(p, "keys");
-                        if (keys == null) throw new Exception("hotkey needs keys");
-                        List<string> names = new List<string>();
-                        if (keys is string)
+                        List<object> keyList;
+                        int[] vks = ParseHotkey(p, out keyList);
+                        if (Delivery(p, cfg, "foreground") == "background")
                         {
-                            foreach (string part in ((string)keys).Split('+'))
-                                if (part.Trim().Length > 0) names.Add(part.Trim());
+                            if (!HasExplicitTarget(p))
+                                throw new DeliveryException(
+                                    "background_unavailable",
+                                    "background hotkey needs " +
+                                    "window_title or hwnd");
+                            IntPtr root = TargetRoot(p, null, null);
+                            Dictionary<string, object> pm =
+                                PostMessageChannel.Hotkey(root, vks);
+                            lastChannel = "postmessage";
+                            pm["keys"] = keyList;
+                            return pm;
                         }
-                        else if (keys is System.Collections.ArrayList)
-                        {
-                            foreach (object k in (System.Collections.ArrayList)keys)
-                                names.Add(Convert.ToString(k));
-                        }
-                        if (names.Count == 0 || names.Count > 6)
-                            throw new Exception("hotkey needs 1-6 keys");
-                        int[] vks = new int[names.Count];
-                        for (int i = 0; i < names.Count; i++) vks[i] = VirtualKey(names[i]);
+                        ForegroundGate(p, cfg);
                         Native.SendVirtualKeys(vks);
-                        List<object> keyList = new List<object>();
-                        foreach (string n in names) keyList.Add(n);
                         r["keys"] = keyList;
+                        r["delivery_mode"] = "sendinput";
                         return r;
                     }
                 case "mouse_drag":
@@ -695,9 +1031,22 @@ namespace DesktopHelper
                         if (duration > 5000) duration = 5000;
                         CheckInScreen(x1, y1);
                         CheckInScreen(x2, y2);
+                        if (Delivery(p, cfg, "foreground") == "background")
+                        {
+                            Dictionary<string, object> res =
+                                BackgroundDrag(p, x1, y1, x2, y2, button,
+                                    duration);
+                            res["x1"] = x1; res["y1"] = y1;
+                            res["x2"] = x2; res["y2"] = y2;
+                            res["button"] = button;
+                            res["duration_ms"] = duration;
+                            return res;
+                        }
+                        ForegroundGate(p, cfg);
                         Native.Drag(x1, y1, x2, y2, button, duration);
                         r["x1"] = x1; r["y1"] = y1; r["x2"] = x2; r["y2"] = y2;
                         r["button"] = button; r["duration_ms"] = duration;
+                        r["delivery_mode"] = "sendinput";
                         return r;
                     }
                 case "mouse_scroll":
@@ -708,49 +1057,71 @@ namespace DesktopHelper
                         if (notches == 0 || notches < -100 || notches > 100)
                             throw new Exception("notches must be between -100 and 100, excluding 0");
                         bool horizontal = GetBool(p, "horizontal");
+                        if (Delivery(p, cfg, "foreground") == "background")
+                        {
+                            Dictionary<string, object> res =
+                                BackgroundScroll(p, notches, horizontal);
+                            res["notches"] = notches;
+                            res["horizontal"] = horizontal;
+                            return res;
+                        }
+                        ForegroundGate(p, cfg);
                         MaybeMove(p);
                         Native.Scroll(notches, horizontal);
                         r["notches"] = notches; r["horizontal"] = horizontal;
+                        r["delivery_mode"] = "sendinput";
                         return r;
                     }
                 case "mouse_down":
-                    {
-                        string button = Button(p);
-                        MaybeMove(p);
-                        Native.MouseDown(button);
-                        r["button"] = button; r["held"] = true;
-                        r["auto_release_seconds"] = 30;
-                        return r;
-                    }
                 case "mouse_up":
-                    {
-                        string button = Button(p);
-                        Native.MouseUp(button);
-                        r["button"] = button; r["held"] = false;
-                        return r;
-                    }
                 case "key_down":
-                    {
-                        string key = GetString(p, "key");
-                        if (string.IsNullOrEmpty(key)) throw new Exception("key_down needs key");
-                        Native.KeyDown(VirtualKey(key));
-                        r["key"] = key; r["held"] = true;
-                        r["auto_release_seconds"] = 30;
-                        return r;
-                    }
                 case "key_up":
                     {
-                        string key = GetString(p, "key");
-                        if (string.IsNullOrEmpty(key)) throw new Exception("key_up needs key");
-                        Native.KeyUp(VirtualKey(key));
-                        r["key"] = key; r["held"] = false;
+                        if (Delivery(p, cfg, "foreground") == "background")
+                            throw new DeliveryException(
+                                "background_unavailable",
+                                action + " holds physical input state; " +
+                                "foreground lease only");
+                        ForegroundGate(p, cfg);
+                        if (action == "mouse_down")
+                        {
+                            string button = Button(p);
+                            MaybeMove(p);
+                            Native.MouseDown(button);
+                            r["button"] = button; r["held"] = true;
+                            r["auto_release_seconds"] = 30;
+                        }
+                        else if (action == "mouse_up")
+                        {
+                            string button = Button(p);
+                            Native.MouseUp(button);
+                            r["button"] = button; r["held"] = false;
+                        }
+                        else if (action == "key_down")
+                        {
+                            string key = GetString(p, "key");
+                            if (string.IsNullOrEmpty(key))
+                                throw new Exception("key_down needs key");
+                            Native.KeyDown(VirtualKey(key));
+                            r["key"] = key; r["held"] = true;
+                            r["auto_release_seconds"] = 30;
+                        }
+                        else
+                        {
+                            string key = GetString(p, "key");
+                            if (string.IsNullOrEmpty(key))
+                                throw new Exception("key_up needs key");
+                            Native.KeyUp(VirtualKey(key));
+                            r["key"] = key; r["held"] = false;
+                        }
+                        r["delivery_mode"] = "sendinput";
                         return r;
                     }
                 case "list_clients":
                     {
-                        HelperConfig cfg = ConfigStore.Load();
+                        HelperConfig fresh = ConfigStore.Load();
                         List<object> list = new List<object>();
-                        foreach (ClientEntry c in cfg.Clients)
+                        foreach (ClientEntry c in fresh.Clients)
                         {
                             Dictionary<string, object> e = new Dictionary<string, object>();
                             e["name"] = c.Name;
@@ -788,6 +1159,8 @@ namespace DesktopHelper
                         Dictionary<string, object> res =
                             UiAutomation.Invoke(p, out logName);
                         logSuffix = logName;
+                        lastChannel = "uia";
+                        res["delivery_mode"] = "uia";
                         return res;
                     }
                 case "ui_set_value":
@@ -796,14 +1169,34 @@ namespace DesktopHelper
                         Dictionary<string, object> res =
                             UiAutomation.SetValue(p, out logName);
                         logSuffix = logName;
+                        lastChannel = "uia";
+                        res["delivery_mode"] = "uia";
+                        return res;
+                    }
+                case "ui_scroll":
+                    {
+                        string logName;
+                        Dictionary<string, object> res =
+                            UiAutomation.ScrollElement(p, out logName);
+                        logSuffix = logName;
+                        lastChannel = "uia";
                         return res;
                     }
                 case "ui_focus":
                     {
+                        bool lease = Delivery(p, cfg, "background") ==
+                            "foreground" || GetBool(p, "allow_focus");
+                        if (!lease)
+                            throw new DeliveryException(
+                                "background_unavailable",
+                                "ui_focus steals keyboard focus; pass " +
+                                "delivery:\"foreground\" or allow_focus:true");
+                        ForegroundGate(p, cfg);
                         string logName;
                         Dictionary<string, object> res =
                             UiAutomation.Focus(p, out logName);
                         logSuffix = logName;
+                        res["delivery_mode"] = "sendinput";
                         return res;
                     }
                 default:

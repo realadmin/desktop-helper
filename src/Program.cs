@@ -1,4 +1,4 @@
-// desktop-helper v0.3.0 entry point: single instance, tray icon,
+// desktop-helper v0.4.0 entry point: single instance, tray icon,
 // emergency hotkey, stop.flag compatibility with stop-helper.bat.
 using System;
 using System.Drawing;
@@ -22,11 +22,19 @@ namespace DesktopHelper
         [STAThread]
         public static void Main(string[] args)
         {
+            // --instance=<name> allows a parallel test instance with
+            // its own config/port; default behaviour unchanged.
+            string instanceSuffix = "";
+            foreach (string a in args)
+                if (a.StartsWith("--instance="))
+                    instanceSuffix = "-" + a.Substring(11);
             bool createdNew;
-            mutex = new Mutex(true, "Local\\DesktopHelperSingleInstance",
+            mutex = new Mutex(true,
+                "Local\\DesktopHelperSingleInstance" + instanceSuffix,
                 out createdNew);
             showEvent = new EventWaitHandle(false,
-                EventResetMode.AutoReset, "Local\\DesktopHelperShowWindow");
+                EventResetMode.AutoReset,
+                "Local\\DesktopHelperShowWindow" + instanceSuffix);
             if (!createdNew)
             {
                 try { showEvent.Set(); } catch { }
@@ -69,6 +77,7 @@ namespace DesktopHelper
 
             SetupTray();
             Native.StartEmergencyHotkey();
+            UserActivity.Start();
             server.Start();
             window.RefreshOverview();
             UpdateTray();

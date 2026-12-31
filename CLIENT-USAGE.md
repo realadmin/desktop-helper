@@ -1,4 +1,4 @@
-# desktop-helper 客户端说明（给 Muse 看）v0.3.0
+# desktop-helper 客户端说明（给 Muse 看）v0.4.0
 
 笔记本上跑着一个小帮手程序，经 Tailscale 私人网络接收指令，执行截图、鼠标、键盘操作。
 
@@ -66,7 +66,7 @@ python3 client-example.py --host <TAILSCALE_IP> --proxy "$tunnel_proxy" ping
 笔记本前的人按 Ctrl+Alt+Q 可紧急暂停全部远程操控，再按一次恢复；暂停期间所有动作都会被拒绝并返回 paused 错误。遇到这个错误不要重试，等人恢复后再继续。
 
 
-## 元素读取（v0.3.0 新增，UI Automation）
+## 元素读取（v0.4.0 新增，UI Automation）
 
 先读元素、再截图确认，是推荐的混合用法：元素给精确坐标和状态，截图给视觉兜底。`bounding_rect` 与 `center` 是与截图/点击一致的屏幕物理像素。目标窗口默认前台窗口，也可传 `window_title`（标题子串）或 `hwnd`。白名单、暂停、日志规则与其它动作一致；密码框的 `value` 一律为 null。
 
@@ -79,3 +79,34 @@ python3 client-example.py --host <TAILSCALE_IP> --proxy "$tunnel_proxy" ping
 | `ui_focus` | 同上定位 | 把键盘焦点移到元素 |
 
 自绘界面（微信聊天区、MuMu、游戏画布等）元素树可能稀疏：`node_count` 小、具名元素少时不要假装读到了，改走截图定位。元素 `id` 只对最近一次 `ui_snapshot` 有效，界面变化后重新快照。
+
+## 后台优先投递（v0.4.0 新增）
+
+目标：不抢用户物理鼠标键盘、不抢前台焦点。统一动作 `act`（kind=click/drag/scroll/type/key/move），
+或给现有动作（mouse_click/type_text/hotkey/mouse_scroll/mouse_drag/mouse_move/mouse_down/up/key_down/up/ui_focus）
+加 `delivery` 参数：
+
+- `delivery:"background"`：只走不抢通道，做不到返回结构化错误
+  `{"ok":false,"error_code":"background_unavailable","error":"原因…"}`，绝不自动降级前台。
+- `delivery:"foreground"`：显式租约，允许 SendInput 抢占，红框亮起，日志记录 lease_start/lease_end。
+  用户近 1.5 秒内有物理键鼠活动时拒绝并返回 `error_code:"user_active"`；
+  传 `wait_ms`（0–30000）可等待用户停手后执行。
+- `act` 不带 delivery 时默认 background（设置「后台优先」开时）；旧动作不带 delivery 保持原前台行为（兼容），
+  但同样受用户活动守卫保护。`ui_focus` 例外：默认拒绝，须 `delivery:"foreground"` 或 `allow_focus:true`。
+
+每个动作结果带 `delivery_mode`：`uia` / `postmessage` / `synthetic_pointer` / `sendinput`，
+日志行尾 `via=<channel>`。`verified:false` 表示投递了但无法确认生效，不要当成功证据。
+
+通道顺序（background click）：UIA hit-test Invoke → PostMessage 子控件 → 合成笔注入。
+- UIA：标准控件最稳，不动光标；自绘界面（微信/游戏/Canvas）元素树稀疏则走不通。
+- PostMessage：传统 Win32 后台/遮挡窗口可达；Chromium/Electron DOM、UWP、GTK、终端、微信/QQ 等
+  已知丢弃清单直接报错。投递的按键不更新修饰键状态，依赖 GetKeyState 的组合键可能不触发。
+- 合成笔：可见坐标点击/拖拽/滑动，光标保存并恢复；目标被遮挡时报错，绝不误点遮挡窗口。
+  合成指针可能激活目标窗口（系统行为），需要绝对不激活时只用 UIA/PostMessage。
+- type/key 的 background 必须带明确目标（`window_title`/`hwnd`，或元素 `name`/`automation_id` 走 UIA 填值）。
+
+仍需前台租约的场景：mouse_move、按住不放（mouse_down/key_down）、无目标打字、
+被遮挡的 Chromium/自绘/游戏窗口、右键/中键落在丢弃清单应用上、UAC/管理员窗口。
+
+ping 新增字段：background_first/user_guard/user_guard_ms/user_idle_ms/cursor/foreground_title/delivery_modes。
+新增动作 `ui_scroll`（ScrollPattern）。设置页可开关后台优先与用户活动守卫。

@@ -1,4 +1,4 @@
-// desktop-helper v0.3.0 WPF UI (code-built, no XAML files).
+// desktop-helper v0.4.0 WPF UI (code-built, no XAML files).
 // One window, five pages: overview / devices / log / self-test / settings.
 using System;
 using System.Collections.Generic;
@@ -45,7 +45,8 @@ namespace DesktopHelper
         private StackPanel testList;
         private Button testBtn;
         // settings
-        private CheckBox autostartToggle, trayToggle, indicatorToggle;
+        private CheckBox autostartToggle, trayToggle, indicatorToggle,
+            backgroundToggle, guardToggle;
         private TextBox portBox;
         private TextBlock settingsNote;
 
@@ -558,7 +559,8 @@ namespace DesktopHelper
             string title = a.Result == "auth_failed"
                 ? "未授权尝试（已拒绝）" : a.Client;
             mid.Children.Add(Text(title, 14, a.Result == "auth_failed" ? Red : TextMain, true));
-            mid.Children.Add(Text(a.Action + " · " + a.Source + " · " + a.Result,
+            mid.Children.Add(Text(a.Action + " · " + a.Source + " · " + a.Result +
+                (a.Channel.Length > 0 ? " · via " + a.Channel : ""),
                 12, TextMuted, false));
             Grid.SetColumn(mid, 1);
             g.Children.Add(mid);
@@ -621,7 +623,8 @@ namespace DesktopHelper
             if (server.Recent.Count > 0)
             {
                 ActivityItem last = server.Recent[server.Recent.Count - 1];
-                cardRecent.Text = last.Time.ToString("HH:mm") + " " + last.Action;
+                cardRecent.Text = last.Time.ToString("HH:mm") + " " + last.Action +
+                    (last.Channel.Length > 0 ? " · " + last.Channel : "");
             }
             else cardRecent.Text = "暂无";
 
@@ -1049,6 +1052,30 @@ namespace DesktopHelper
                 int uiCount = uiNodes;
                 rows.Add(delegate { TestRow("元素读取（UI Automation）",
                     uiCount > 0, uiDetail); });
+                string bgDetail;
+                bool bgOk = false;
+                try
+                {
+                    string logName;
+                    Dictionary<string, object> p2 =
+                        new Dictionary<string, object>();
+                    p2["window_title"] = "Desktop Helper";
+                    p2["name"] = "连接测试";
+                    p2["control_type"] = "Button";
+                    UiAutomation.Invoke(p2, out logName);
+                    IntPtr own = Win32.FindWindowByTitle("Desktop Helper");
+                    Dictionary<string, object> pm =
+                        PostMessageChannel.Click(own, -50, -50, "left", false);
+                    bgOk = true;
+                    bgDetail = "UIA Invoke 与 PostMessage 通道可用" +
+                        "（postmessage verified=" + pm["verified"] + "），" +
+                        "后台优先=" + (fresh.BackgroundFirst ? "开" : "关") +
+                        "，用户守卫=" + (fresh.UserGuard ? "开" : "关");
+                }
+                catch (Exception ex)
+                { bgDetail = "后台投递自检失败：" + ex.Message; }
+                rows.Add(delegate { TestRow("后台投递（不抢键鼠）",
+                    bgOk, bgDetail); });
                 bool cfgOk = File.Exists(Paths.Config);
                 rows.Add(delegate { TestRow("配置文件", cfgOk, Paths.Config); });
 
@@ -1095,6 +1122,22 @@ namespace DesktopHelper
                 fresh.Indicator = indicatorToggle.IsChecked == true;
                 ConfigStore.Save(fresh);
                 Native.IndicatorEnabled = fresh.Indicator;
+            };
+            backgroundToggle = SettingRow(rows, "后台优先",
+                "act 动作默认走不抢鼠标键盘的通道，做不到明确报错");
+            backgroundToggle.Click += delegate
+            {
+                HelperConfig fresh = ConfigStore.Load();
+                fresh.BackgroundFirst = backgroundToggle.IsChecked == true;
+                ConfigStore.Save(fresh);
+            };
+            guardToggle = SettingRow(rows, "用户活动守卫",
+                "你正在用键鼠时，前台租约动作自动让行（阈值 1.5 秒）");
+            guardToggle.Click += delegate
+            {
+                HelperConfig fresh = ConfigStore.Load();
+                fresh.UserGuard = guardToggle.IsChecked == true;
+                ConfigStore.Save(fresh);
             };
             page.Children.Add(Card(rows));
 
@@ -1235,6 +1278,8 @@ namespace DesktopHelper
             autostartToggle.IsChecked = AutostartValue() != null;
             trayToggle.IsChecked = cfg.CloseToTray;
             indicatorToggle.IsChecked = cfg.Indicator;
+            backgroundToggle.IsChecked = cfg.BackgroundFirst;
+            guardToggle.IsChecked = cfg.UserGuard;
             portBox.Text = cfg.Port.ToString();
         }
 

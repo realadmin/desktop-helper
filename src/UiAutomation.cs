@@ -1,4 +1,4 @@
-// desktop-helper v0.3.0 UI Automation element layer.
+// desktop-helper v0.4.0 UI Automation element layer (background-first).
 // Reads the accessibility tree of a target window and returns a pruned,
 // compact structure whose bounding_rect values are physical screen
 // pixels in the same coordinate space as screenshot / mouse_click
@@ -17,6 +17,25 @@ namespace DesktopHelper
     public static class UiAutomation
     {
         private const int TimeoutMs = 5000;
+        // LegacyIAccessible pattern (id 10018) has no managed wrapper
+        // type in .NET Framework; look it up by id and call
+        // DoDefaultAction through reflection.
+        private static readonly AutomationPattern LegacyPattern =
+            AutomationPattern.LookupById(10018);
+
+        private static bool TryLegacyDoDefault(AutomationElement el)
+        {
+            object pat;
+            if (LegacyPattern == null ||
+                !el.TryGetCurrentPattern(LegacyPattern, out pat))
+                return false;
+            System.Reflection.MethodInfo m =
+                pat.GetType().GetMethod("DoDefaultAction");
+            if (m == null) return false;
+            m.Invoke(pat, null);
+            return true;
+        }
+
         private static readonly Dictionary<string, AutomationElement> LastSnapshot =
             new Dictionary<string, AutomationElement>();
         private static readonly object SnapshotLock = new object();
@@ -145,6 +164,8 @@ namespace DesktopHelper
             if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out pat)) list.Add("scroll");
             if (el.TryGetCurrentPattern(SelectionPattern.Pattern, out pat)) list.Add("selection");
             if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out pat)) list.Add("range_value");
+            if (LegacyPattern != null && el.TryGetCurrentPattern(LegacyPattern, out pat)) list.Add("legacy_iaccessible");
+            if (el.TryGetCurrentPattern(TextPattern.Pattern, out pat)) list.Add("text");
             return list;
         }
 
@@ -308,6 +329,24 @@ namespace DesktopHelper
                     catch { d["value"] = null; }
                 }
             }
+            if (!d.ContainsKey("value"))
+            {
+                object textPat;
+                if (el.TryGetCurrentPattern(TextPattern.Pattern, out textPat))
+                {
+                    bool isPassword2 = false;
+                    try { isPassword2 = el.Current.IsPassword; } catch { }
+                    if (!isPassword2)
+                    {
+                        try
+                        {
+                            d["value"] = Truncate(((TextPattern)textPat)
+                                .DocumentRange.GetText(100), 100);
+                        }
+                        catch { }
+                    }
+                }
+            }
             if (children.Count > 0) d["children"] = children;
             return d;
         }
@@ -356,6 +395,17 @@ namespace DesktopHelper
                 List<object> promoted = new List<object>();
                 Dictionary<string, object> tree =
                     Walk(root, 0, state, promoted, true);
+                bool woke = false;
+                if (state.Count <= 3 && WakeElectronTree(root))
+                {
+                    woke = true;
+                    System.Threading.Thread.Sleep(400);
+                    state = new WalkState();
+                    state.MaxDepth = ParamInt(p, "max_depth", 12, 1, 30);
+                    state.MaxNodes = ParamInt(p, "max_nodes", 300, 10, 2000);
+                    promoted = new List<object>();
+                    tree = Walk(root, 0, state, promoted, true);
+                }
                 lock (SnapshotLock)
                 {
                     LastSnapshot.Clear();
@@ -367,6 +417,7 @@ namespace DesktopHelper
                 r["window"] = WindowInfo(root);
                 r["node_count"] = state.Count;
                 r["truncated"] = state.Truncated;
+                r["electron_wake_attempted"] = woke;
                 r["tree"] = tree;
                 return r;
             });
@@ -585,11 +636,15 @@ namespace DesktopHelper
                         ec.Collapse();
                     used = "expand_collapse";
                 }
+                else if (TryLegacyDoDefault(el))
+                {
+                    used = "legacy_iaccessible";
+                }
                 else
                 {
-                    throw new Exception(
+                    throw new DeliveryException("background_unavailable",
                         "element has no invoke/toggle/selection_item/" +
-                        "expand_collapse pattern: " + captured);
+                        "expand_collapse/legacy pattern: " + captured);
                 }
                 Dictionary<string, object> r = summary;
                 r["invoked"] = true;
@@ -620,8 +675,30 @@ namespace DesktopHelper
                 Dictionary<string, object> summary = ElementSummary(el);
                 object pat;
                 if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pat))
-                    throw new Exception(
+                {
+                    object rangePat;
+                    double num;
+                    if (el.TryGetCurrentPattern(RangeValuePattern.Pattern,
+                        out rangePat) &&
+                        double.TryParse(text, out num))
+                    {
+                        RangeValuePattern rv = (RangeValuePattern)rangePat;
+                        if (rv.Current.IsReadOnly)
+                            throw new Exception(
+                                "element value is read-only: " + captured);
+                        rv.SetValue(num);
+                        Dictionary<string, object> rr = summary;
+                        rr["set"] = true;
+                        rr["pattern"] = "range_value";
+                        rr["value_readback"] =
+                            rv.Current.Value.ToString();
+                        rr["matches"] =
+                            Math.Abs(rv.Current.Value - num) < 0.0001;
+                        return rr;
+                    }
+                    throw new DeliveryException("background_unavailable",
                         "element does not support ValuePattern: " + captured);
+                }
                 ValuePattern vp = (ValuePattern)pat;
                 if (vp.Current.IsReadOnly)
                     throw new Exception("element value is read-only: " + captured);
@@ -660,6 +737,130 @@ namespace DesktopHelper
                 Dictionary<string, object> r = ElementSummary(el);
                 el.SetFocus();
                 r["focused"] = true;
+                return r;
+            });
+            logName = captured;
+            return result;
+        }
+
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr hwnd, uint msg,
+            IntPtr wParam, IntPtr lParam);
+
+        // Electron/Chromium renderers build their accessibility tree
+        // lazily; WM_GETOBJECT with UiaRootObjectId (-25) to the
+        // render-widget child wakes it for a real UIA client.
+        private static bool WakeElectronTree(AutomationElement root)
+        {
+            try
+            {
+                int hwnd = root.Current.NativeWindowHandle;
+                if (hwnd == 0) return false;
+                IntPtr child = Win32.FindChildByClass(new IntPtr(hwnd),
+                    "Chrome_RenderWidgetHostHWND");
+                if (child == IntPtr.Zero) return false;
+                SendMessage(child, 0x003D, IntPtr.Zero, new IntPtr(-25));
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // Coordinate click, background route 1: hit-test the point and
+        // invoke the nearest ancestor with an actionable pattern.
+        // Returns null when nothing actionable is at the point.
+        public static Dictionary<string, object> HitTestInvoke(
+            int x, int y, out string logName)
+        {
+            string captured = "";
+            Dictionary<string, object> result =
+                Run<Dictionary<string, object>>(delegate()
+            {
+                AutomationElement el = AutomationElement.FromPoint(
+                    new System.Windows.Point(x, y));
+                for (int depth = 0; el != null && depth < 8; depth++)
+                {
+                    bool enabled = true;
+                    try { enabled = el.Current.IsEnabled; } catch { }
+                    object pat;
+                    string used = null;
+                    if (enabled &&
+                        el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                    { ((InvokePattern)pat).Invoke(); used = "invoke"; }
+                    else if (enabled &&
+                        el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                    { ((TogglePattern)pat).Toggle(); used = "toggle"; }
+                    else if (enabled && el.TryGetCurrentPattern(
+                        SelectionItemPattern.Pattern, out pat))
+                    { ((SelectionItemPattern)pat).Select(); used = "selection_item"; }
+                    else if (enabled && TryLegacyDoDefault(el))
+                    {
+                        used = "legacy_iaccessible";
+                    }
+                    if (used != null)
+                    {
+                        captured = SafeName(el);
+                        Dictionary<string, object> r = ElementSummary(el);
+                        r["invoked"] = true;
+                        r["pattern"] = used;
+                        r["delivery_mode"] = "uia";
+                        r["verified"] = false;
+                        return r;
+                    }
+                    el = TreeWalker.ControlViewWalker.GetParent(el);
+                }
+                return null;
+            });
+            logName = captured;
+            return result;
+        }
+
+        public static Dictionary<string, object> ScrollElement(
+            Dictionary<string, object> p, out string logName)
+        {
+            string captured = "";
+            Dictionary<string, object> result =
+                Run<Dictionary<string, object>>(delegate()
+            {
+                AutomationElement el = Locate(p);
+                captured = SafeName(el);
+                object pat;
+                if (!el.TryGetCurrentPattern(ScrollPattern.Pattern, out pat))
+                    throw new DeliveryException("background_unavailable",
+                        "element does not support ScrollPattern: " + captured);
+                ScrollPattern sp = (ScrollPattern)pat;
+                int notches = ParamInt(p, "notches", -3, -100, 100);
+                bool horizontal = false;
+                object hv;
+                if (p.TryGetValue("horizontal", out hv) && hv != null)
+                    horizontal = Convert.ToBoolean(hv);
+                ScrollAmount amount = Math.Abs(notches) >= 10
+                    ? ScrollAmount.LargeIncrement
+                    : ScrollAmount.SmallIncrement;
+                ScrollAmount dec = Math.Abs(notches) >= 10
+                    ? ScrollAmount.LargeDecrement
+                    : ScrollAmount.SmallDecrement;
+                int steps = Math.Max(1, Math.Abs(notches) / 3);
+                for (int i = 0; i < steps; i++)
+                {
+                    if (horizontal)
+                        sp.Scroll(notches > 0 ? amount : dec,
+                            ScrollAmount.NoAmount);
+                    else
+                        sp.Scroll(ScrollAmount.NoAmount,
+                            notches > 0 ? dec : amount);
+                }
+                Dictionary<string, object> r = ElementSummary(el);
+                r["scrolled"] = true;
+                r["delivery_mode"] = "uia";
+                r["verified"] = false;
+                try
+                {
+                    r["scroll_percent"] = horizontal
+                        ? sp.Current.HorizontalScrollPercent
+                        : sp.Current.VerticalScrollPercent;
+                }
+                catch { }
                 return r;
             });
             logName = captured;

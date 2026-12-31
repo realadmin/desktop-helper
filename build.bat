@@ -12,4 +12,4 @@ set FW=C:\Windows\Microsoft.NET\Framework64\v4.0.30319
   /reference:"%FW%\System.Web.Extensions.dll" ^
   /reference:"%FW%\WPF\UIAutomationClient.dll" ^
   /reference:"%FW%\WPF\UIAutomationTypes.dll" ^
-  src\Program.cs src\Ui.cs src\Core.cs src\Native.cs src\UiAutomation.cs
+  src\Program.cs src\Ui.cs src\Core.cs src\Native.cs src\UiAutomation.cs src\Background.cs
