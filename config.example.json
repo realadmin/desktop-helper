@@ -1,0 +1,7 @@
+{
+  "port": 47821,
+  "bind_ip": "",
+  "clients": [
+    { "name": "my-agent", "tailnet_ip": "100.64.0.2", "enabled": true }
+  ]
+}

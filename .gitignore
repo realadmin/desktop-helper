@@ -1,0 +1,5 @@
+DesktopHelper.exe
+config.json
+helper.log
+stop.flag
+*.bak-*
